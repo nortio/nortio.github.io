@@ -12,6 +12,7 @@ pkgs.mkShell.override{
 		bear
 		ninja
 		meson
+		llvmpkgs.llvm
 	];
 	buildInputs = with pkgs; [];
 }

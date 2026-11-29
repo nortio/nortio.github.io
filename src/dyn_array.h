@@ -6,6 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct Span {
+    size_t len;
+    const uint8_t* data;
+} Span;
+
+#define ArrayToSpan(array) (Span){.len = array.count*sizeof(*array.data), .data = (uint8_t*)array.data}
+
 #define typeof(x) __typeof__(x)
 
 #define ArrayForeach(node, array)                                                                                      \

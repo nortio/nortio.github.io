@@ -40,7 +40,7 @@ static inline String *string_new() {
     return newstr;
 }
 
-static inline void string_free(String *str) { free(str); }
+static inline void string_free(String *str) { if(str != NULL) free(str); }
 
 static inline void string_replace(String *src, char f, char r) { replace_cstr(src->data, src->len, f, r); }
 

@@ -4,6 +4,7 @@
 #include "dyn_array.h"
 #include "md4c-html.h"
 #include "str.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +17,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#define STR(x) #x
+#define MAX_NAME_LENGTH 512
+#define HTML_SUFFIX ".html"
 
 #define CHECK(f, reason)                                                                                               \
     do {                                                                                                               \
@@ -33,18 +37,162 @@
         }                                                                                                              \
     } while (0)
 
-Array(char);
-
 typedef struct Entity *EntityPtr;
-Array(EntityPtr);
-
 typedef enum EntityType { DIRECTORY, PAGE } EntityType;
+
+Array(EntityPtr);
+Array(char);
+Array(Span);
+
+typedef struct PageMetadata {
+    Array_Span lines;
+    String *title;
+    String *date;
+    String *lang;
+} PageMetadata;
 
 typedef struct Entity {
     String *name;
+    PageMetadata metadata;
     EntityType type;
     Array_EntityPtr children;
 } Entity;
+
+bool is_empty(const char *str) {
+    if (*str == '\0') {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+// awful
+char *ltrim(char *str) {
+    char *s = str;
+    while (isspace(*s))
+        s++;
+    return s;
+}
+
+// awful pt2
+char *rtrim(char *str) {
+    size_t len = strlen(str);
+    len--;
+    while (len > 0) {
+        if (isspace(str[len])) {
+            str[len] = 0;
+        } else {
+            break;
+        }
+        len--;
+    };
+    return str;
+}
+
+// idc
+char *trim(char *str) {
+    char *s = ltrim(str);
+    return rtrim(s);
+}
+
+Span char_array_get_lines(Span data, size_t *cursor) {
+    if (*cursor > data.len) {
+        return (Span){.len = 0, .data = NULL};
+    }
+
+    char *newline = memchr(&data.data[*cursor], '\n', data.len - *cursor);
+    if (newline == NULL) {
+        return (Span){.len = 0, .data = NULL};
+    }
+    ptrdiff_t diff = newline - (char *)&data.data[*cursor];
+
+    *cursor += diff + 1;
+    return (Span){.data = (uint8_t *)newline - diff, .len = diff};
+}
+
+void free_metadata(PageMetadata *metadata) {
+    Span_array_free(&metadata->lines);
+    string_free(metadata->title);
+    string_free(metadata->date);
+    string_free(metadata->lang);
+}
+
+PageMetadata extract_metadata(Span data) {
+    PageMetadata metadata = {.lines = ArrayInitializer, .title = NULL, .date = NULL, .lang = NULL};
+    const char *frontmatter_header = "---";
+    bool first_header_found = false;
+
+    size_t cursor = 0;
+    Span line = {0};
+    do {
+        line = char_array_get_lines(data, &cursor);
+        if (line.data == NULL) {
+            break;
+        }
+
+        if (memcmp(line.data, frontmatter_header, strlen(frontmatter_header)) == 0) {
+            // header found, is first or last?
+            if (!first_header_found) {
+                first_header_found = true;
+                // skip collecting header line
+                continue;
+            } else {
+                first_header_found = false;
+            }
+        }
+
+        // first line is not frontmatter header, skip extraction
+        if (!first_header_found) {
+            break;
+        }
+
+        const char *value = memchr(line.data, ':', line.len);
+        if (value != NULL && !is_empty(++value)) {
+            char keybuf[MAX_NAME_LENGTH] = {0};
+            char valuebuf[MAX_NAME_LENGTH] = {0};
+
+            ptrdiff_t keylen = value - (char *)line.data - 1;
+            size_t valuelen = line.len - keylen;
+
+#define TITLE_KEY title
+#define DATE_KEY date
+#define LANG_KEY lang
+
+#define KEY_MATCHES(key, line) keylen == sizeof(STR(key)) - 1 && memcmp(line.data, STR(key), keylen) == 0
+
+            memset(keybuf, 0, MAX_NAME_LENGTH);
+            memset(valuebuf, 0, MAX_NAME_LENGTH);
+
+            memcpy(keybuf, line.data, keylen);
+            memcpy(valuebuf, &line.data[keylen + 1], valuelen);
+
+            char *key = trim(keybuf);
+            char *value = trim(valuebuf);
+
+            if (KEY_MATCHES(TITLE_KEY, line)) {
+                metadata.title = string_from_cstr(value);
+            } else if (KEY_MATCHES(DATE_KEY, line)) {
+                metadata.date = string_from_cstr(value);
+            } else if (KEY_MATCHES(LANG_KEY, line)) {
+                metadata.lang = string_from_cstr(value);
+            } else {
+                Span_array_push(&metadata.lines, line);
+            }
+
+            printf("%s: %s\n", key, value);
+        }
+
+    } while (first_header_found);
+
+    if (first_header_found) {
+        fprintf(stderr, "unterminated frontmatter header\n");
+        Span_array_free(&metadata.lines);
+    }
+
+    ArrayForeach(node, metadata.lines) { printf("EXTRA METADATA: %.*s\n", (int)node.len, node.data); }
+
+    return metadata;
+}
 
 const char *indent(int level) {
     const char *map[] = {"", "\t", "\t\t", "\t\t\t", "\t\t\t\t"};
@@ -72,7 +220,7 @@ void entity_free(Entity *parent) {
 }
 
 void entity_print(Entity *en, int level) {
-    printf("%se:%.*s\n", indent(level), (int)en->name->len, en->name->data);
+    printf("%s%s:%.*s\n", indent(level), en->type == DIRECTORY ? "d" : "p", (int)en->name->len, en->name->data);
     ArrayForeach(node, en->children) { entity_print(node, level + 1); }
 }
 
@@ -174,17 +322,19 @@ int closeall(Span *file_data) {
 
 void process(const MD_CHAR *data, MD_SIZE size, void *userdata) {
     Array_char *out = userdata;
-    fprintf(stdout, "L: %.*s\n", size, data);
+    // fprintf(stdout, "L: %.*s\n", size, data);
     char_array_push_multiple(out, (char *)data, size);
 }
 
-int read_and_parse(int fd, size_t file_size, Array_char *out) {
+int read_and_parse(int fd, size_t file_size, Array_char *out, PageMetadata *metadata) {
     int err = 0;
     Span file_data = fdreadall(fd, file_size, &err);
     if (err) {
         perror("read_and_parse");
         return 1;
     }
+
+    *metadata = extract_metadata(file_data);
 
     if (md_html((const char *)file_data.data, file_data.len, process, out, 0, 0)) {
         fprintf(stderr, "md_html failed\n");
@@ -271,9 +421,9 @@ int walk(GeneratorContext *context, EntityPtr parent, DIR *input, DIR *output) {
             }
 
             Entity *entity = entity_new(DIRECTORY, ent->d_name);
-            entity_push_child(context->tree, entity);
+            entity_push_child(parent, entity);
 
-            int res = walk(context, parent, in_dir, out_dir);
+            int res = walk(context, entity, in_dir, out_dir);
             if (res) {
                 return res;
             }
@@ -283,10 +433,6 @@ int walk(GeneratorContext *context, EntityPtr parent, DIR *input, DIR *output) {
 
             continue;
         }
-
-#define STR(x) #x
-#define MAX_NAME_LENGTH 512
-#define HTML_SUFFIX ".html"
 
         char name[MAX_NAME_LENGTH];
         memset(name, 0, MAX_NAME_LENGTH);
@@ -332,13 +478,15 @@ int walk(GeneratorContext *context, EntityPtr parent, DIR *input, DIR *output) {
             continue;
         }
 
-        if (parent == context->tree && strcmp(ext, "index.md") == 0) {
+        if (parent == context->tree && strcmp(ent->d_name, "index.md") == 0) {
             // skip processing index, we need all posts first
             // TODO: make this generic for every folder, not just for the root
+            printf("skipping root index.md\n");
             continue;
         }
 
-        if (read_and_parse(fd, f.st_size, &out)) {
+        PageMetadata metadata;
+        if (read_and_parse(fd, f.st_size, &out, &metadata)) {
             fprintf(stderr, "read_and_parse failed!\n");
             return 1;
         }
@@ -358,6 +506,10 @@ int walk(GeneratorContext *context, EntityPtr parent, DIR *input, DIR *output) {
             perror("close");
             return 1;
         }
+
+        Entity *entity = entity_new(PAGE, name);
+        entity->metadata = metadata;
+        entity_push_child(parent, entity);
     }
 
     char_array_free(&out);
@@ -403,7 +555,7 @@ int main(int argc, char **argv) {
     Entity *root = entity_new(DIRECTORY, "root");
     context.tree = root;
 
-    walk(&context, root, content_dir, out_dir);
+    walk(&context, context.tree, content_dir, out_dir);
 
     entity_print(root, 0);
 
@@ -426,12 +578,25 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        ArrayForeach(node, context.tree->children) {
+        // TODO: huge hack, generate links for toplevel dirs (and pages contained within dirs)
+        ArrayForeach(toplevel_node, context.tree->children) {
+            if (toplevel_node->type != DIRECTORY) {
+                continue;
+            }
+
+            ArrayForeach(node, toplevel_node->children) {
+                if (node->type != PAGE) {
+                    continue;
+                }
+
 #define MAX_TEMP_BUF 1024
-            char buf[MAX_TEMP_BUF] = {0};
-            int len = snprintf(buf, MAX_TEMP_BUF, "<a href=\"%s/\">%s</a>", node->name->data, node->name->data);
-            buf[MAX_TEMP_BUF - 1] = '\0';
-            char_array_push_multiple(&index_out, buf, len);
+                char buf[MAX_TEMP_BUF] = {0};
+                int len =
+                    snprintf(buf, MAX_TEMP_BUF, "<a href=\"%s/%s\">%s</a>", toplevel_node->name->data, node->name->data,
+                             node->metadata.title != NULL ? node->metadata.title->data : node->name->data);
+                buf[MAX_TEMP_BUF - 1] = '\0';
+                char_array_push_multiple(&index_out, buf, len);
+            }
         }
     }
 

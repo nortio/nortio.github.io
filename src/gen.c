@@ -49,6 +49,7 @@ typedef struct PageMetadata {
     String *title;
     String *date;
     String *lang;
+    size_t header_end_pos;
 } PageMetadata;
 
 typedef struct Entity {
@@ -143,6 +144,7 @@ PageMetadata extract_metadata(Span data) {
 
         // first line is not frontmatter header, skip extraction
         if (!first_header_found) {
+            metadata.header_end_pos = 0;
             break;
         }
 
@@ -187,8 +189,10 @@ PageMetadata extract_metadata(Span data) {
     if (first_header_found) {
         fprintf(stderr, "unterminated frontmatter header\n");
         Span_array_free(&metadata.lines);
+        metadata.header_end_pos = 0;
     }
 
+    metadata.header_end_pos = cursor;
     ArrayForeach(node, metadata.lines) { printf("EXTRA METADATA: %.*s\n", (int)node.len, node.data); }
 
     return metadata;
@@ -247,8 +251,8 @@ int fdwriteall(int fd, Span data) {
     size_t written = 0;
     do {
         written = write(fd, data.data, data.len);
-        if (written == 0) {
-            perror("fwrite");
+        if (written < 0) {
+            perror("write");
             return 1;
         }
     } while (data.len - written);
@@ -335,8 +339,9 @@ int read_and_parse(int fd, size_t file_size, Array_char *out, PageMetadata *meta
     }
 
     *metadata = extract_metadata(file_data);
+    printf("frontmatter header ends at %lu\n", metadata->header_end_pos);
 
-    if (md_html((const char *)file_data.data, file_data.len, process, out, 0, 0)) {
+    if (md_html((const char *)file_data.data+metadata->header_end_pos, file_data.len-metadata->header_end_pos, process, out, 0, 0)) {
         fprintf(stderr, "md_html failed\n");
         return 1;
     }
@@ -498,6 +503,7 @@ int walk(GeneratorContext *context, EntityPtr parent, DIR *input, DIR *output) {
             return 1;
         }
 
+        printf("[walk] writing %s\n", name);
         CHECK(fdwriteall(html_file_fd, context->top), "fdwriteall");
         CHECK(fdwriteall(html_file_fd, ArrayToSpan(out)), "fdwriteall");
         CHECK(fdwriteall(html_file_fd, context->bottom), "fdwriteall");
@@ -606,6 +612,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    printf("[main] writing index.html\n");
     CHECK(fdwriteall(html_file_fd, context.top), "fdwriteall");
     CHECK(fdwriteall(html_file_fd, ArrayToSpan(index_out)), "fdwriteall");
     CHECK(fdwriteall(html_file_fd, context.bottom), "fdwriteall");

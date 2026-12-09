@@ -1,4 +1,4 @@
 baseURL = 'https://nortio.github.io/'
 locale = 'it-it'
 title = "nortio's blog"
-theme = 'simple'
+theme = 'etch'

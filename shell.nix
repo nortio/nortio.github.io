@@ -6,13 +6,7 @@ pkgs.mkShell.override{
 	stdenv = llvmpkgs.stdenv;
 } {
 	nativeBuildInputs = with pkgs.buildPackages; [
-		pkg-config
-		llvmpkgs.clang-tools
-		gnumake
-		bear
-		ninja
-		meson
-		llvmpkgs.llvm
+		hugo
 	];
 	buildInputs = with pkgs; [];
 }
